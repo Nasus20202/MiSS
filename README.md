@@ -2,13 +2,13 @@
 
 Modelowanie i symulacja systemów | PG
 
-| Lab | Temat | Kod | Raport |
-| --- | --- | --- | --- |
-| 1 | Ruch ciała w jednorodnym polu grawitacyjnym | [lab1.m](Lab1/lab1.m) | [lab1.pdf](Lab1/lab1.pdf) |
-| 2 | Odbicia ciała od powierzchni | [lab2.py](Lab2/lab2.py) | [lab2.pdf](Lab2/lab2.pdf) |
-| 3 | Równanie falowe, drgania struny | [lab3.py](Lab3/lab3.py) | [lab3.pdf](Lab3/lab3.pdf) |
-| 4 | Interpolacja radialnymi funkcjami bazowymi (RBF) | [lab4.py](Lab4/lab4.py) | [lab4.pdf](Lab4/lab4.pdf) |
-| 5 | Całkowanie metodą Monte Carlo | [lab5.py](Lab5/lab5.py) | [lab5.pdf](Lab5/lab5.pdf) |
+| Lab | Temat | Kod | Raport | Wyprowadzenia |
+| --- | --- | --- | --- | --- |
+| 1 | Ruch ciała w jednorodnym polu grawitacyjnym | [lab1.m](Lab1/lab1.m) | [lab1.pdf](Lab1/lab1.pdf) | [raport](Lab1/lab1.pdf) |
+| 2 | Odbicia ciała od powierzchni | [lab2.py](Lab2/lab2.py) | [lab2.pdf](Lab2/lab2.pdf) | [raport](Lab2/lab2.pdf) |
+| 3 | Równanie falowe, drgania struny | [lab3.py](Lab3/lab3.py) | [lab3.pdf](Lab3/lab3.pdf) | [wyprowadzenie.pdf](Lab3/wyprowadzenie.pdf) |
+| 4 | Interpolacja radialnymi funkcjami bazowymi (RBF) | [lab4.py](Lab4/lab4.py) | [lab4.pdf](Lab4/lab4.pdf) | [README](Lab4/README.md) |
+| 5 | Całkowanie metodą Monte Carlo | [lab5.py](Lab5/lab5.py) | [lab5.pdf](Lab5/lab5.pdf) | [README](Lab5/README.md) |
 
 ## Uruchomienie
 

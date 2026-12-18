@@ -113,8 +113,28 @@ Procesor: #d.cpu, RAM: #num(d.ram_gib, n: 0) GiB. Oprogramowanie: #d.software. B
   Dla $N = #next.n$ zabrakło pamięci: potrzeba $16 N^4 = #num(16 * calc.pow(next.n, 4) / 1e9, n: 1)$ GB.
 ]
 
+*Co obciąża procesor.* Rozkład LU w funkcji `fit`, $O(K^3)$:
+
+```python
+np.linalg.solve(phi, values)
+```
+
+Dla $N = 129$ ta linijka zajmuje 106,5 s, czyli 97% czasu dopasowania. Złożenie macierzy trwa 3,2 s.
+
+*Co obciąża pamięć.* Macierz $K times K$, $O(K^2)$, tworzona w funkcji `rbf_matrix`:
+
+```python
+np.exp(-(beta**2) * cdist(a, b, "sqeuclidean"))
+```
+
+W pamięci są tu naraz dwie macierze: kwadraty odległości z `cdist` i wynik `np.exp`. Tyle samo potrzebuje potem `solve` ($bold(Phi)$ i jej kopia do rozkładu LU). Dla $N = 129$ szczyt w obu linijkach to około 4,5 GB. W osobnej próbie dla $N = 160$ z limitem 8 GB (potrzeba 10,5 GB) system przerwał program właśnie w `np.exp`, jeszcze przed `solve`.
+
 = Pomysły na rozszerzenie limitu
 
-- *Podział obszaru na mniejsze części* z osobną interpolacją w każdej. Czas rośnie jak $K^3$, więc wiele małych układów jest dużo tańszych od jednego dużego. Trzeba jednak gładko połączyć części na granicach.
-- *Niższa precyzja* (float32, float16, float8): mniej bajtów na liczbę, więc mniej pamięci i szybsze obliczenia. Kosztem jest dokładność (float64 ma około 16 cyfr, float32 około 7, float16 około 3), a przy złym uwarunkowaniu wynik szybko traci sens.
-- *Mocniejszy sprzęt* (GPU, więcej RAM): obliczenia są szybsze, ale czas nadal rośnie jak $N^6$, a pamięć jak $N^4$.
+Najpierw ogranicza nas czas rozkładu LU, a dopiero dla większych $N$ pamięć na dwie macierze $K times K$.
+
+- *Podział obszaru na mniejsze części* z osobną interpolacją w każdej. Zmniejsza oba koszty: przy podziale na 4 równe części każda ma $K \/ 4$ punktów, więc LU jest łącznie około 16 razy tańszy, a pojedyncza macierz zajmuje 16 razy mniej pamięci. Trzeba jednak gładko połączyć części na granicach.
+- *Szybszy algorytm rozwiązywania układu* niż LU, wykorzystujący to, że $bold(Phi)$ jest symetryczna. Skraca najdłuższy etap obliczeń, ale może być mniej odporny na złe uwarunkowanie.
+- *Jedna macierz zamiast dwóch*: `np.exp` i solver mogą zapisywać wynik w miejscu starej macierzy, bez kopii. Pamięć spada o połowę ($8 N^4$ zamiast $16 N^4$ B), co pozwala na $N$ większe o około 19%. Nie skraca to jednak LU, a macierz $bold(Phi)$ zostaje zniszczona.
+- *Niższa precyzja* (float32, float16, float8): mniej bajtów na liczbę, więc mniejsze macierze i szybszy LU. Kosztem jest dokładność (float64 ma około 16 cyfr, float32 około 7, float16 około 3), a przy złym uwarunkowaniu wynik szybko traci sens.
+- *Mocniejszy sprzęt*: GPU przyspiesza LU, a więcej RAM pozwala zmieścić większe macierze. Czas nadal rośnie jak $N^6$, a pamięć jak $N^4$.

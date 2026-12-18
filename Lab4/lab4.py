@@ -1,260 +1,258 @@
+"""Tasks 2 and 3: choice of beta, test errors, computation time. Writes results.json for lab4.typ."""
 import json
 import platform
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from typing import NamedTuple
+from typing import TypeVar
 
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy
-from scipy.linalg import LinAlgError, cho_factor, cho_solve
-from scipy.linalg.lapack import dpocon
-from scipy.spatial.distance import cdist
+
+from rbf import (X_MAX, Y_MAX, Model, Points, Vector, check, centre_error, errors, evaluate, f, fit, grid,
+                 random_points, spacing)
+
+SEED: int = 193328
+Q: int = 200
+TUNING_NS: list[int] = [5, 9, 13, 17, 25]
+BETA_H: list[float] = [0.25, 0.5, 1.0, 2.0, 4.0]  # phi(h) = exp(-(beta h)^2), so beta h fits every N
+PLOT_N: int = 17
+TIME_BUDGET: float = 120.0  # s
+CENTRE_TOL: float = 1e-8  # max |s(x_i) - F_i| of a reliable fit
+FOLDER: Path = Path(__file__).parent
+
+T = TypeVar("T")
 
 
-# TODO: replace with the function assigned by the instructor (and update F_TYPST, shown in the report).
-# Now: the example from the RBF lecture, slide 28.
-def f(p: np.ndarray) -> np.ndarray:
-    x, y = p[:, 0], p[:, 1]
-    return np.sin(np.pi * x) * np.sin(np.pi / 2 * y) * np.exp(-(x**2 + y**2) / 6)
-
-
-F_TYPST = "sin(pi x) dot.op sin(pi / 2 y) dot.op e^(-(x^2 + y^2) / 6)"
-
-SEED = 193328
-Q = 200
-TUNING_NS = [5, 9, 13, 17, 25]
-TIMING_NS = TUNING_NS + [33, 49, 65, 81, 97, 113, 129, 145, 161, 177, 193, 225, 257]
-BETA_H = [0.25, 0.5, 1.0, 2.0, 4.0]  # starting sweep of beta * h
-PLOT_N = 17
-TIME_BUDGET = 60.0  # s, for a single fit
-CENTRE_TOL = 1e-8  # largest accepted error at the centres
-TINY = 1e-30  # smaller entries of Phi are set to zero
-
-
-class Model(NamedTuple):
-    centres: np.ndarray
-    weights: np.ndarray
+@dataclass(frozen=True)
+class Trial:
+    """One fit while tuning beta, errors on the tuning set."""
+    n: int
+    beta_h: float
     beta: float
+    rms: float | None
+    centre: float | None
+    reliable: bool
+    status: str  # ok, inaccurate (centre error > CENTRE_TOL), solver failed
 
 
-# --- RBF interpolation ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Selected:
+    """Chosen beta for one N, with errors on the test set."""
+    n: int
+    k: int
+    beta_h: float
+    beta: float
+    rms: float
+    centre: float
+    test_rms: float
+    test_max: float
 
 
-def grid(n: int) -> np.ndarray:
-    t = np.arange(n) / (n - 1)
-    x, y = np.meshgrid(t, t, indexing="ij")
-    return np.column_stack([x.ravel(), y.ravel()])
+@dataclass(frozen=True)
+class Timing:
+    n: int
+    k: int
+    beta_h: float
+    beta: float
+    t_fit: float | None
+    reps: int
+    t_err: float | None
+    rms: float | None
+    status: str  # ok, too slow, no memory
 
 
-def rbf_matrix(a: np.ndarray, b: np.ndarray, beta: float) -> np.ndarray:
-    """exp(-(beta r)^2) for all pairs of points, computed in place to keep one K x K array."""
-    phi = cdist(a, b, "sqeuclidean")
-    phi *= -(beta**2)
-    np.exp(phi, out=phi)
-    # Products of tiny entries are subnormal numbers, which make the solver several times slower.
-    phi[phi < TINY] = 0.0
-    return phi
+@dataclass(frozen=True)
+class Results:
+    seed: int
+    q: int
+    budget: float
+    centre_tol: float
+    check: float
+    plot_n: int
+    cpu: str
+    ram_gib: float
+    software: str
+    tuning: list[Selected]
+    sweeps: list[Trial]
+    timing: list[Timing]
 
 
-def fit(centres: np.ndarray, values: np.ndarray, beta: float) -> tuple[Model, str]:
-    """Solve Phi a = F by Cholesky factorisation. Returns the model and a warning ('' if none)."""
-    phi = rbf_matrix(centres, centres, beta)
-    norm = phi.sum(axis=0).max()
-    # Phi is symmetric, so phi.T is the same matrix in the column order LAPACK can overwrite.
-    factor = cho_factor(phi.T, lower=True, overwrite_a=True, check_finite=False)
-    rcond, _ = dpocon(factor[0], norm, uplo="L")
-    weights = cho_solve(factor, values, check_finite=False)
-    warning = "ill-conditioned" if rcond < np.finfo(float).eps else ""
-    return Model(centres, weights, beta), warning
+# --- Task 2: choice of beta ----------------------------------------------------------------------
 
 
-def evaluate(model: Model, points: np.ndarray) -> np.ndarray:
-    return rbf_matrix(points, model.centres, model.beta) @ model.weights
-
-
-def errors(model: Model, func, points: np.ndarray) -> tuple[float, float]:
-    """RMS and maximum error of the model at the query points."""
-    e = evaluate(model, points) - func(points)
-    return float(np.sqrt(np.mean(e**2))), float(np.abs(e).max())
-
-
-# --- Section 2: tuning of beta -------------------------------------------------------------------
-
-
-def centre_error(model: Model, values: np.ndarray) -> float:
-    return float(np.abs(evaluate(model, model.centres) - values).max())
-
-
-def is_reliable(rms: float, centre: float) -> bool:
-    """Finite results and values at the centres reproduced. Solver warnings are only recorded."""
-    return bool(np.isfinite(rms) and np.isfinite(centre) and centre <= CENTRE_TOL)
-
-
-def try_beta(n: int, beta_h: float, points: np.ndarray) -> dict:
-    centres = grid(n)
-    values = f(centres)
-    row = {"n": n, "beta_h": beta_h, "beta": beta_h * (n - 1), "rms": None, "centre": None, "reliable": False}
+def try_beta(n: int, beta_h: float, points: Points) -> Trial:
+    """Fit with beta = beta h / h. Reliable: finite errors and the data reproduced at the centres."""
+    centres: Points = grid(n)
+    values: Vector = f(centres)
+    beta: float = beta_h / spacing(n)
     try:
-        model, warning = fit(centres, values, row["beta"])
-    except LinAlgError:
-        return row | {"status": "Cholesky failed"}
-    row["rms"], _ = errors(model, f, points)
-    row["centre"] = centre_error(model, values)
-    row["reliable"] = is_reliable(row["rms"], row["centre"])
-    return row | {"status": warning or "ok"}
+        model: Model = fit(centres, values, beta)
+    except np.linalg.LinAlgError:
+        return Trial(n, beta_h, beta, None, None, False, "solver failed")
+    rms, _ = errors(model, f, points)
+    centre: float = centre_error(model, values)
+    reliable: bool = bool(np.isfinite(rms) and centre <= CENTRE_TOL)
+    return Trial(n, beta_h, beta, rms, centre, reliable, "ok" if reliable else "inaccurate")
 
 
-def best(rows: list[dict]) -> dict:
-    return min((r for r in rows if r["reliable"]), key=lambda r: r["rms"])
+def best(trials: list[Trial]) -> Trial:
+    """Reliable trial with the lowest tuning RMS."""
+    return min((t for t in trials if t.reliable and t.rms is not None), key=lambda t: t.rms or 0.0)
 
 
-def tune(n: int, points: np.ndarray) -> list[dict]:
-    """Starting sweep, then a finer one between the neighbours of the best candidate."""
-    rows = [try_beta(n, bh, points) for bh in BETA_H]
-    centre = best(rows)["beta_h"]
-    fine = np.geomspace(centre / 2, centre * 2, 17)
-    return rows + [try_beta(n, float(bh), points) for bh in fine if bh not in BETA_H]
+def tune(n: int, points: Points) -> list[Trial]:
+    """Starting sweep, then 17 log-spaced values from half to twice the best one."""
+    trials: list[Trial] = [try_beta(n, bh, points) for bh in BETA_H]
+    b: float = best(trials).beta_h
+    # The sweep steps by x2, so the optimum lies between the neighbours b/2 and 2b.
+    # Log spacing because beta h acts as a factor; 17 points = steps of 4^(1/16) ~ 9%, with b in the middle.
+    fine: list[float] = [float(bh) for bh in np.geomspace(b / 2, b * 2, 17) if bh not in BETA_H]
+    return trials + [try_beta(n, bh, points) for bh in fine]
 
 
-# --- Section 3: computation time -----------------------------------------------------------------
+# --- Task 3: computation time --------------------------------------------------------------------
 
 
-def available_memory() -> float:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable"):
-            return int(line.split()[1]) * 1024
-    raise RuntimeError("MemAvailable not found")
+def meminfo(key: str) -> float:
+    """Bytes from /proc/meminfo, e.g. MemTotal, MemAvailable."""
+    line: str = next(l for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith(key))
+    return int(line.split()[1]) * 1024
 
 
-def timed(func, *args):
-    t0 = perf_counter()
-    result = func(*args)
+def timed(func: Callable[..., T], *args: object) -> tuple[float, T]:
+    """Elapsed time of one call, and its result."""
+    t0: float = perf_counter()
+    result: T = func(*args)
     return perf_counter() - t0, result
 
 
-def benchmark(selected: dict[int, float], last_beta_h: float, test: np.ndarray) -> tuple[list[dict], dict]:
-    rows = []
+def measure(n: int, beta_h: float, test: Points) -> Timing:
+    """One N. While the fit misses the centres, beta h is raised by sqrt(2)."""
+    k: int = n * n
+    if 16 * k**2 > 0.8 * meminfo("MemAvailable"):  # Phi + the copy np.linalg.solve factorises, 8 B each
+        return Timing(n, k, beta_h, beta_h / spacing(n), None, 0, None, None, "no memory")
+    centres: Points = grid(n)
+    values: Vector = f(centres)
+    while True:
+        beta: float = beta_h / spacing(n)
+        t, model = timed(fit, centres, values, beta)
+        if centre_error(model, values) <= CENTRE_TOL:
+            break
+        beta_h *= np.sqrt(2)
+    # t_fit: median of up to 5 runs, fewer when they add up to over 20 s
+    times: list[float] = [t]
+    while len(times) < 5 and sum(times) < 20:
+        times.append(timed(fit, centres, values, beta)[0])
+    # t_err: s and f at the Q test points, then E_RMS and E_max
+    err_times: list[float] = [timed(errors, model, f, test)[0] for _ in range(5)]
+    rms, _ = errors(model, f, test)
+    t_fit: float = median(times)
+    return Timing(n, k, beta_h, beta, t_fit, len(times), median(err_times), rms,
+                  "ok" if t_fit <= TIME_BUDGET else "too slow")
+
+
+def benchmark(beta_h: float, test: Points) -> list[Timing]:
+    """N = 10, 20, 40, ... until a fit fails, then binary search between the last passing and the failing N."""
     fit(grid(9), f(grid(9)), 4.0)  # warm-up
-    for n in TIMING_NS:
-        k = n * n
-        need = 8 * k**2 * 1.125  # matrix + boolean mask in rbf_matrix
-        free = available_memory()
-        if need > 0.9 * free:
-            return rows, {"reason": "memory", "n": n, "need_gb": need / 1e9, "free_gb": free / 1e9}
+    rows: list[Timing] = []
 
-        beta = selected.get(n, last_beta_h * (n - 1))
-        centres = grid(n)
-        values = f(centres)
-        t, (model, warning) = timed(fit, centres, values, beta)
-        times = [t]
-        while len(times) < 5 and sum(times) < 20:
-            times.append(timed(fit, centres, values, beta)[0])
-        err_runs = [timed(errors, model, f, test) for _ in range(5)]
-        rms, _ = err_runs[0][1]
-        t_fit = median(times)
-        centre = centre_error(model, values)
-        rows.append({
-            "n": n, "k": k, "beta": beta, "t_fit": t_fit, "reps": len(times),
-            "t_err": median(t for t, _ in err_runs), "rms": rms, "centre": centre,
-            "reliable": is_reliable(rms, centre), "status": warning or "ok",
-        })
-        print(f"N = {n:3d}  K = {k:6d}  beta = {beta:7.2f}  t_fit = {t_fit:.2e} s ({len(times)}x)  "
-              f"t_err = {rows[-1]['t_err']:.2e} s  test RMS = {rms:.2e}  centres {centre:.0e}  {rows[-1]['status']}", flush=True)
-        if t_fit > TIME_BUDGET:
-            return rows, {"reason": "time", "n": n, "t": t_fit}
-    return rows, {"reason": "end of list", "n": TIMING_NS[-1]}
+    def passes(n: int) -> bool:
+        r: Timing = measure(n, rows[-1].beta_h if rows else beta_h, test)  # keep a raised beta h
+        rows.append(r)
+        print(r, flush=True)
+        return r.status == "ok"
+
+    # Double N until a fit fails. Then ok passes and fail does not: halve [ok, fail] until they are neighbours.
+    ok: int = 0
+    n: int = 10
+    while passes(n):
+        ok, n = n, 2 * n
+    fail: int = n
+    while fail - ok > 1:
+        mid: int = (ok + fail) // 2
+        if passes(mid):
+            ok = mid
+        else:
+            fail = mid
+    return rows
 
 
-def machine() -> dict:
-    cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                if line.startswith("model name")), platform.processor())
-    ram = next(int(line.split()[1]) * 1024 for line in Path("/proc/meminfo").read_text().splitlines()
-               if line.startswith("MemTotal"))
-    return {"cpu": cpu, "ram_gib": ram / 2**30, "python": platform.python_version(),
-            "numpy": np.__version__, "scipy": scipy.__version__}
+def software() -> str:
+    return f"Python {platform.python_version()}, NumPy {np.__version__}, SciPy {scipy.__version__}"
+
+
+def cpu_name() -> str:
+    line: str = next(l for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name"))
+    return line.split(":", 1)[1].split("@")[0].strip()
 
 
 # --- Plots ---------------------------------------------------------------------------------------
 
 
-def plot_surface(model: Model, n: int, path: Path) -> None:
-    m = 201
-    t = np.linspace(0, 1, m)
-    z = evaluate(model, grid(m)).reshape(m, m)  # z[i, j] = s(x_i, y_j)
-    fig, ax = plt.subplots(figsize=(6.5, 5.2))
-    image = ax.contourf(t, t, z.T, levels=30, cmap="viridis")
+def plot_surface(model: Model, n: int) -> None:
+    x: Vector = np.linspace(0, X_MAX, 201)
+    y: Vector = np.linspace(0, Y_MAX, 301)
+    xx, yy = np.meshgrid(x, y)
+    z = evaluate(model, np.column_stack([xx.ravel(), yy.ravel()])).reshape(xx.shape)
+    fig, ax = plt.subplots(figsize=(5, 6))
+    image = ax.contourf(x, y, z, levels=30, cmap="viridis")
     ax.plot(*model.centres.T, "r.", markersize=3, label="centres")
     ax.set(xlabel="x", ylabel="y", title=f"$s_\\beta(x, y)$, N = {n}, $\\beta$ = {model.beta:.2f}", aspect="equal")
     ax.legend(loc="lower right")
     fig.colorbar(image, label="$s_\\beta(x, y)$")
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    fig.savefig(FOLDER / "surface.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
-def plot_tuning(sweeps: dict[int, list[dict]], path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    for n, rows in sweeps.items():
-        ok = sorted((r for r in rows if r["reliable"]), key=lambda r: r["beta_h"])
-        line, = ax.loglog([r["beta_h"] for r in ok], [r["rms"] for r in ok], ".-", label=f"N = {n}")
-        bad = [r for r in rows if not r["reliable"] and r["rms"] is not None]
-        ax.loglog([r["beta_h"] for r in bad], [r["rms"] for r in bad], "x", color=line.get_color())
-    ax.set(xlabel="$\\beta h$", ylabel="tuning RMS error")
-    ax.legend()
-    ax.grid(True, which="both", alpha=0.3)
-    fig.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_timing(rows: list[dict], path: Path) -> None:
-    k = np.array([r["k"] for r in rows], dtype=float)
-    t_fit = np.array([r["t_fit"] for r in rows])
-    t_err = np.array([r["t_err"] for r in rows])
+def plot_timing(rows: list[Timing]) -> None:
+    rows = sorted((r for r in rows if r.t_fit is not None), key=lambda r: r.n)
+    k: Vector = np.array([r.k for r in rows], dtype=float)
+    t_fit: Vector = np.array([r.t_fit for r in rows])
+    t_err: Vector = np.array([r.t_err for r in rows])
     fig, ax = plt.subplots(figsize=(8, 4.5))
     ax.loglog(k, t_fit, "o-", label="$t_{fit}$")
     ax.loglog(k, t_err, "s-", label="$t_{err}$")
+    # reference slopes through the last point
     ax.loglog(k, t_fit[-1] * (k / k[-1]) ** 3, "--", color="gray", label="$\\sim K^3$")
     ax.loglog(k, t_err[-1] * (k / k[-1]), ":", color="gray", label="$\\sim K$")
     ax.axhline(TIME_BUDGET, color="r", linewidth=0.8, label="time budget")
     ax.set(xlabel="$K = N^2$", ylabel="time [s]", ylim=(t_err.min() / 3, None))
     ax.legend()
     ax.grid(True, which="both", alpha=0.3)
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    fig.savefig(FOLDER / "timing.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
 def main() -> None:
-    folder = Path(__file__).parent
-    rng = np.random.default_rng(SEED)
-    tuning = rng.random((Q, 2))
-    test = rng.random((Q, 2))
+    rng: np.random.Generator = np.random.default_rng(SEED)
+    # two successive draws from one seeded generator
+    tuning: Points = random_points(rng, Q)
+    test: Points = random_points(rng, Q)
 
-    sweeps, table = {}, []
+    sweeps: dict[int, list[Trial]] = {}
+    table: list[Selected] = []
     for n in TUNING_NS:
         sweeps[n] = tune(n, tuning)
-        chosen = best(sweeps[n])
-        model, _ = fit(grid(n), f(grid(n)), chosen["beta"])
-        rms, e_max = errors(model, f, test)
-        table.append(chosen | {"k": n * n, "test_rms": rms, "test_max": e_max})
-        print(f"N = {n:2d}  beta = {chosen['beta']:.3f} (beta h = {chosen['beta_h']:.3f})  "
-              f"tuning RMS = {chosen['rms']:.2e}  test RMS = {rms:.2e}  test max = {e_max:.2e}  "
-              f"error at centres = {chosen['centre']:.1e}")
+        chosen: Trial = best(sweeps[n])
+        assert chosen.rms is not None and chosen.centre is not None  # reliable fits have both
+        model: Model = fit(grid(n), f(grid(n)), chosen.beta)
+        rms, e_max = errors(model, f, test)  # the test set is used only here, after beta is chosen
+        table.append(Selected(n, n * n, chosen.beta_h, chosen.beta, chosen.rms, chosen.centre, rms, e_max))
+        print(f"N = {n:2d}  beta = {chosen.beta:.3f} (beta h = {chosen.beta_h:.3f})  "
+              f"tuning RMS = {chosen.rms:.1e}  test RMS = {rms:.1e}  test max = {e_max:.1e}")
         if n == PLOT_N:
-            plot_surface(model, n, folder / "surface.png")
-    plot_tuning(sweeps, folder / "tuning.png")
+            plot_surface(model, n)
 
-    selected = {r["n"]: r["beta"] for r in table}
-    timing, stop = benchmark(selected, table[-1]["beta_h"], test)
-    print("stopped:", stop)
-    plot_timing(timing, folder / "timing.png")
+    timing: list[Timing] = benchmark(table[-1].beta_h, test)
+    plot_timing(timing)
 
-    results = {
-        "function": F_TYPST, "seed": SEED, "q": Q, "budget": TIME_BUDGET, "centre_tol": CENTRE_TOL,
-        "plot_n": PLOT_N, "machine": machine(), "tuning": table,
-        "sweeps": [r for rows in sweeps.values() for r in rows], "timing": timing, "stop": stop,
-    }
-    (folder / "results.json").write_text(json.dumps(results, indent=1))
+    results = Results(SEED, Q, TIME_BUDGET, CENTRE_TOL, check(), PLOT_N, cpu_name(), meminfo("MemTotal") / 2**30,
+                      software(), table, [t for trials in sweeps.values() for t in trials], timing)
+    (FOLDER / "results.json").write_text(json.dumps(asdict(results), indent=1))
 
 
 if __name__ == "__main__":

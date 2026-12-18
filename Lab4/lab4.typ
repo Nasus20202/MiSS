@@ -12,13 +12,14 @@
   if m >= 10 { m = m / 10; e = e + 1 }
   $#num(m, n: n) dot.op 10^#e$
 }
-#let sec(x) = if x < 0.1 { sci(x) } else { num(x, n: 2) }
-#let status(s) = (
-  "ok": "ok", "ill-conditioned": "ostrzeżenie: źle uwarunkowana", "Cholesky failed": "błąd Cholesky'ego",
-).at(s)
-#let usable = d.timing.filter(r => r.reliable and r.t_fit <= d.budget)
-#let limit = usable.last()
-#let last = d.timing.last()
+#let sec(x) = if x == none { [--] } else if x < 0.1 { sci(x) } else { num(x, n: 2) }
+#let timing = d.timing.sorted(key: r => r.n)
+#let limit = timing.filter(r => r.status == "ok").last()
+#let next = timing.find(r => r.n == limit.n + 1)
+#let measured = timing.filter(r => r.t_fit != none)
+#let last = measured.last()
+#let same = measured.filter(r => r.beta_h == last.beta_h)
+#let status(s) = ("ok": "ok", "too slow": "za wolno", "no memory": "brak pamięci").at(s)
 
 #align(center)[
   #text(size: 14pt, weight: "bold")[MiSS - Laboratorium 4] \
@@ -28,12 +29,11 @@
 
 = Dane z zadania
 
-// TODO: funkcja przydzielona przez prowadzącego (zmienić f i F_TYPST w lab4.py). Teraz: przykład z wykładu, slajd 28.
-Funkcja na obszarze $D = [0, 1] times [0, 1]$:
+Zestaw 1. Funkcja na obszarze $D = [0, 2] times [0, 3]$:
 
-$ f(x, y) = #eval(d.function, mode: "math"). $
+$ f(x, y) = sin(pi x) sin((2 pi) / 3 y) exp(-"0,35" x). $
 
-Środki RBF to wszystkie $K = N^2$ punktów siatki $N times N$ o kroku $h = 1 \/ (N - 1)$. Ziarno generatora: #d.seed. Jednym generatorem losujemy kolejno dwa zbiory po $Q = #d.q$ punktów: zbiór do strojenia $beta$ i zbiór testowy. Oba są stałe w całym ćwiczeniu.
+Środki RBF to wszystkie $K = N^2$ punktów siatki $N times N$: $x_i = 2 i \/ (N - 1)$, $y_j = 3 j \/ (N - 1)$. Kroki siatki to $h_x = 2 \/ (N - 1)$ i $h_y = 3 \/ (N - 1)$. Jako $h$ bierzemy mniejszy krok $h_x$, bo najbliżsi sąsiedzi decydują o uwarunkowaniu. Ziarno generatora: #d.seed. Jednym generatorem losujemy kolejno dwa zbiory po $Q = #d.q$ punktów równomiernie na $D$: zbiór do strojenia $beta$ i zbiór testowy. Oba są stałe w całym ćwiczeniu.
 
 = Opis metody
 
@@ -41,15 +41,15 @@ $ f(x, y) = #eval(d.function, mode: "math"). $
 
 $ s_beta (bold(x)) = sum_(i=1)^K a_i phi_beta (norm(bold(x) - bold(x)_i)_2), quad phi_beta (r) = e^(-(beta r)^2). $
 
-Warunek $s_beta (bold(x)_i) = f(bold(x)_i)$ daje układ równań $bold(Phi) bold(a) = bold(F)$, gdzie $Phi_(i j) = phi_beta (norm(bold(x)_i - bold(x)_j)_2)$.
+Warunek $s_beta (bold(x)_i) = f(bold(x)_i)$ daje układ równań $bold(Phi) bold(a) = bold(F)$, gdzie $Phi_(i j) = phi_beta (norm(bold(x)_i - bold(x)_j)_2)$. Sprawdzenie na siatce $5 times 5$ dla $beta h = 1$: $max_i abs(s_beta (bold(x)_i) - F_i) = #sci(d.check)$, czyli dokładność maszynowa.
 
-*Rozwiązanie układu.* Macierz $bold(Phi)$ jest symetryczna i dodatnio określona, więc używamy rozkładu Cholesky'ego. Jest to solver bezpośredni, około dwa razy tańszy od LU. Nie liczymy macierzy odwrotnej. Elementy mniejsze niż $10^(-30)$ zerujemy: są dużo poniżej dokładności obliczeń, a ich iloczyny to liczby zdenormalizowane, które kilkukrotnie spowalniają solver.
+*Rozwiązanie układu.* Używamy `numpy.linalg.solve`, czyli eliminacji Gaussa z wyborem elementu głównego (rozkład LU).
 
 *Błędy* w punktach $bold(q)_j$, dla $e_j = s_beta (bold(q)_j) - f(bold(q)_j)$:
 
 $ E_"max" = max_j abs(e_j), quad E_"RMS" = sqrt(1 / Q sum_(j=1)^Q e_j^2). $
 
-*Wiarygodność.* Dopasowanie uznajemy za wiarygodne, gdy rozkład się powiódł, wyniki są skończone, a błąd w środkach nie przekracza $10^(-8)$. Osobno zapisujemy ostrzeżenie, gdy oszacowanie $1 \/ kappa(bold(Phi))$ jest mniejsze od precyzji maszynowej.
+*Wiarygodność.* Dopasowanie uznajemy za wiarygodne, gdy solver nie zgłosił błędu, wyniki są skończone, a błąd w środkach $max_i abs(s_beta (bold(x)_i) - F_i)$ nie przekracza $10^(-8)$. Przy złym uwarunkowaniu wagi $a_i$ są bardzo duże, a z nimi rośnie błąd zaokrągleń w środkach.
 
 *Dobór $beta$.* Dla każdego $N$ sprawdzamy $beta h in {"0,25"; "0,5"; 1; 2; 4}$, a potem 17 wartości rozłożonych logarytmicznie od połowy do dwukrotności najlepszej z nich (zakresy dla kolejnych $N$: #d.tuning.map(t => { let b = d.sweeps.filter(r => r.n == t.n).slice(0, 5).filter(r => r.reliable).sorted(key: r => r.rms).first().beta_h; [$N = #t.n$: #num(b / 2)--#num(b * 2)] }).join("; ")). Wybieramy wiarygodne dopasowanie z najmniejszym $E_"RMS"$ na zbiorze do strojenia. Zbioru testowego używamy dopiero po wyborze $beta$.
 
@@ -67,56 +67,54 @@ $ E_"max" = max_j abs(e_j), quad E_"RMS" = sqrt(1 / Q sum_(j=1)^Q e_j^2). $
   caption: [Wybrane $beta$ i błędy dla każdej siatki.],
 )
 
-#figure(image("tuning.png", width: 78%), caption: [Błąd RMS na zbiorze do strojenia w funkcji $beta h$. Kropki: dopasowania wiarygodne, krzyżyki: odrzucone z powodu błędu w środkach. Brak punktu oznacza, że rozkład Cholesky'ego się nie powiódł.])
-
 #let plotted = d.tuning.find(r => r.n == d.plot_n)
-#figure(image("surface.png", width: 62%), caption: [Interpolant $s_beta (x, y)$ dla $N = #plotted.n$, $beta = #num(plotted.beta)$ na siatce $201 times 201$. Czerwone punkty to środki RBF.])
+#figure(image("surface.png", width: 62%), caption: [Interpolant $s_beta (x, y)$ dla $N = #plotted.n$, $beta = #num(plotted.beta)$ na siatce $201 times 301$. Czerwone punkty to środki RBF.])
 
-// Sprawdzić ten komentarz po zmianie funkcji f.
-*Wpływ $beta$.* Duże $beta$ daje wąskie funkcje bazowe: układ jest dobrze uwarunkowany, ale między środkami interpolant opada i błąd jest duży. Mniejsze $beta$ daje gładszy interpolant i mniejszy błąd, ale wiersze $bold(Phi)$ stają się prawie jednakowe i uwarunkowanie szybko rośnie. Najlepsze $beta$ leży blisko granicy, za którą rozkład zawodzi. Wyjątkiem jest $N = 5$, gdzie minimum leży wewnątrz zakresu wiarygodnych $beta$.
+*Wpływ $beta$.* Duże $beta$ to wąskie górki: interpolant opada między środkami i błąd jest duży. Małe $beta$ to szerokie górki: błąd maleje, ale macierz staje się źle uwarunkowana. Najlepsze $beta$ leży więc tuż przed granicą, za którą wyniki psują zaokrąglenia (poza $N = 5$).
 
-*Wpływ $N$.* Przy stałym $beta h <= 1$ błąd maleje ze wzrostem $N$. Błąd dla najlepszego $beta$ nie maleje jednak monotonicznie, bo dla większych $N$ uwarunkowanie nie pozwala użyć tak małego $beta h$. Dokładność ogranicza więc arytmetyka podwójnej precyzji, a nie liczba punktów.
+*Wpływ $N$.* Przy stałym $beta h$ więcej punktów daje mniejszy błąd: dla $beta h = #num(last.beta_h, n: 2)$ RMS spada od #sci(same.first().rms) ($N = #same.first().n$) do #sci(limit.rms) ($N = #limit.n$).
 
-*Strojenie a test.* Błędy RMS na obu zbiorach są prawie równe, więc wybór $beta$ nie dopasował się do konkretnych punktów zbioru strojącego.
+*Strojenie a test.* Błędy RMS na obu zbiorach różnią się najwyżej o około 30%, więc wybór $beta$ nie dopasował się do konkretnych punktów zbioru strojącego.
 
-#let failed = d.sweeps.filter(r => r.status == "Cholesky failed")
-#let warned = d.sweeps.filter(r => r.status == "ill-conditioned")
-#let inexact = d.sweeps.filter(r => r.rms != none and not r.reliable)
-*Problemy numeryczne.* Na #d.sweeps.len() dopasowań rozkład nie powiódł się #failed.len() razy, ostrzeżenie o uwarunkowaniu pojawiło się #warned.len() razy, a #inexact.len() dopasowania odrzucono z powodu błędu w środkach.
+#let failed = d.sweeps.filter(r => r.status == "solver failed")
+#let inexact = d.sweeps.filter(r => r.status == "inaccurate")
+#let lowest = inexact.sorted(key: r => r.rms).first()
+*Problemy numeryczne.* Na #d.sweeps.len() dopasowań #if failed.len() > 0 [solver zgłosił macierz osobliwą #failed.len() razy, a ] else [solver ani razu nie zgłosił błędu, a ]#inexact.len() razy błąd w środkach przekroczył $10^(-8)$ i dopasowanie odrzuciliśmy. Część odrzuconych dopasowań miała mniejszy błąd RMS niż wybrane, np. dla $N = #lowest.n$, $beta h = #num(lowest.beta_h, n: 2)$: RMS #sci(lowest.rms) przy błędzie w środkach #sci(lowest.centre). Próg $10^(-8)$ jest więc ostrożny.
 
 = Czas obliczeń i praktyczny limit
 
-Procesor: #d.machine.cpu, RAM: #num(d.machine.ram_gib, n: 1) GiB. Python #d.machine.python, NumPy #d.machine.numpy, SciPy #d.machine.scipy. Podajemy medianę powtórzeń: do 5 dla $t_"fit"$ (mniej, gdy ich łączny czas przekracza 20 s) i 5 dla $t_"err"$. Dla $N > #d.tuning.last().n$ używamy ostatniego wybranego $beta h = #num(d.tuning.last().beta_h)$.
+Procesor: #d.cpu, RAM: #num(d.ram_gib, n: 0) GiB. Oprogramowanie: #d.software. Budżet na jedno dopasowanie: #num(d.budget) s. Podajemy medianę powtórzeń: do 5 dla $t_"fit"$ (mniej, gdy ich łączny czas przekracza 20 s) i 5 dla $t_"err"$.
+
+*Szukanie limitu.* Podwajamy $N$ (10, 20, 40, ...), aż dopasowanie przekroczy budżet albo nie zmieści się w pamięci. Potem szukamy binarnie między ostatnim udanym a pierwszym nieudanym $N$. Program nie alokuje macierzy, gdy macierz i jej kopia w solverze ($16 N^4$ B) zajęłyby ponad 80% dostępnej pamięci.
+
+*Parametr $beta$.* Zaczynamy od ostatniego wybranego $beta h = #num(d.tuning.last().beta_h)$. Gdy błąd w środkach przekracza $10^(-8)$, zwiększamy $beta h$ $sqrt(2)$ razy i zostawiamy tę wartość dla kolejnych prób. Użyte $beta h$ podaje tabela.
 
 #figure(
   text(size: 10pt, table(
     columns: 8,
     align: center,
-    table.header[$N$][$K$][$beta$][$t_"fit"$ [s]][powt.][$t_"err"$ [s]][RMS test][status],
-    ..d.timing.map(r => (
-      [#r.n], [#r.k], num(r.beta, n: 2), sec(r.t_fit), [#r.reps], sec(r.t_err), sci(r.rms),
-      status(r.status) + if not r.reliable { " (niewiarygodne)" },
+    table.header[$N$][$K$][$beta h$][$t_"fit"$ [s]][powt.][$t_"err"$ [s]][RMS test][status],
+    ..timing.map(r => (
+      [#r.n], [#r.k], num(r.beta_h, n: 2), sec(r.t_fit), [#r.reps], sec(r.t_err),
+      if r.rms == none [--] else { sci(r.rms) }, status(r.status),
     )).flatten(),
   )),
-  caption: [Czas dopasowania i oceny błędu.],
+  caption: [Czas dopasowania i oceny błędu, w kolejności $N$.],
 )
 
 #figure(image("timing.png", width: 78%), caption: [Czas w funkcji $K$ i przewidywane nachylenia.])
 
 *Złożoność.* Złożenie macierzy kosztuje $O(K^2) = O(N^4)$, rozwiązanie układu $O(K^3) = O(N^6)$, a ocena błędu $O(Q K) = O(N^2)$ przy stałym $Q$. Dwukrotne zwiększenie $N$ oznacza więc 16 razy więcej pamięci, około 64 razy dłuższe rozwiązywanie układu i 4 razy dłuższą ocenę błędu. Dla dużych $K$ pomiary $t_"fit"$ zbliżają się do nachylenia $K^3$. Dla małych $K$ wzrost jest wolniejszy, bo znaczący udział ma składanie macierzy i stały narzut wywołań.
 
-*Limit.* Przyjmujemy budżet #num(d.budget) s na jedno dopasowanie. Największe $N$ w budżecie to *$N = #limit.n$* ($K = #limit.k$): $t_"fit" = #num(limit.t_fit, n: 1)$ s, błąd w środkach #sci(limit.centre), RMS na zbiorze testowym #sci(limit.rms). Sama macierz zajmuje $8 N^4 = #num(8 * calc.pow(limit.n, 4) / 1e9, n: 2)$ GB.
-#if d.stop.reason == "time" [
-  Kolejną próbę, $N = #d.stop.n$, ograniczył czas: #num(d.stop.t, n: 1) s. Macierz ($#num(8 * calc.pow(d.stop.n, 4) / 1e9, n: 2)$ GB) mieściła się w pamięci.
-] else if d.stop.reason == "memory" [
-  Kolejną próbę, $N = #d.stop.n$, ograniczyła pamięć: potrzeba około #num(d.stop.need_gb, n: 1) GB, a wolne było #num(d.stop.free_gb, n: 1) GB.
+*Limit.* Największe $N$ w budżecie to *$N = #limit.n$* ($K = #limit.k$): $t_"fit" = #num(limit.t_fit, n: 1)$ s, RMS na zbiorze testowym #sci(limit.rms). Macierz z kopią w solverze zajmuje $16 N^4 = #num(16 * calc.pow(limit.n, 4) / 1e9, n: 1)$ GB.
+#if next.status == "too slow" [
+  Dla $N = #next.n$ dopasowanie trwało #num(next.t_fit, n: 1) s, więc ograniczeniem jest czas.
+] else [
+  Dla $N = #next.n$ zabrakło pamięci: potrzeba $16 N^4 = #num(16 * calc.pow(next.n, 4) / 1e9, n: 1)$ GB.
 ]
-Sprawdzaliśmy tylko wartości $N$ z tabeli, więc dokładna granica leży między tymi dwiema.
 
 = Pomysły na rozszerzenie limitu
 
-- *Funkcje bazowe o zwartym nośniku* (np. Wendlanda): macierz jest rzadka, co zmniejsza pamięć i czas rozwiązania. Kosztem jest mniejsza dokładność przy małym promieniu nośnika.
-- *Podział obszaru* (partition of unity): wiele małych układów zamiast jednego dużego, więc znika koszt $O(K^3)$. Trzeba dobrać zakładki i wagi łączące fragmenty.
-- *Struktura siatki*: funkcja Gaussa rozdziela się na czynniki zależne od $x$ i $y$, więc na regularnej siatce $bold(Phi) = bold(A) times.o bold(A)$, gdzie $bold(A)$ ma rozmiar $N times N$. Wystarczy rozłożyć $bold(A)$, co kosztuje $O(N^3)$ i $O(N^2)$ pamięci. Metoda działa tylko dla siatki regularnej.
-- *Metoda iteracyjna (CG) bez przechowywania macierzy*: usuwa ograniczenie pamięci. Przy złym uwarunkowaniu wymaga dobrego prekondycjonera.
-- *GPU lub więcej rdzeni*: skraca czas rozkładu, ale nie zmienia rzędu $O(K^3)$, a pamięć GPU jest zwykle mniejsza.
+- *Podział obszaru na mniejsze części* z osobną interpolacją w każdej. Czas rośnie jak $K^3$, więc wiele małych układów jest dużo tańszych od jednego dużego. Trzeba jednak gładko połączyć części na granicach.
+- *Niższa precyzja* (float32, float16, float8): mniej bajtów na liczbę, więc mniej pamięci i szybsze obliczenia. Kosztem jest dokładność (float64 ma około 16 cyfr, float32 około 7, float16 około 3), a przy złym uwarunkowaniu wynik szybko traci sens.
+- *Mocniejszy sprzęt* (GPU, więcej RAM): obliczenia są szybsze, ale czas nadal rośnie jak $N^6$, a pamięć jak $N^4$.
